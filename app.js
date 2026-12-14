@@ -345,29 +345,27 @@
     $('salesSelectAll').checked = picked.length > 0 && picked.length === state.sales.length;
   }
 
-  // Delete every picked sale, one by one through the same DELETE route
-  // the single × button uses, so each quantity is added back to stock.
+  // Delete every picked sale in ONE request. The old one-by-one loop
+  // needed a round trip per sale, so a long history deleted slowly
+  // and could stop part-way. When everything shown is picked, send
+  // { all: true } so entries beyond the shown list go too.
   async function deleteSelectedSales() {
     var picked = state.sales.filter(function (s) { return selectedSaleIds[s.id]; });
     if (!picked.length) return;
-    if (!window.confirm('Delete ' + picked.length + ' sales? Their quantities will be added back to stock.')) return;
-    var failed = 0;
-    var notRestored = 0;
-    for (var i = 0; i < picked.length; i++) {
-      try {
-        var result = await api('/api/sales', 'DELETE', { id: picked[i].id });
-        if (!result.stockRestored) notRestored++;
-        delete selectedSaleIds[picked[i].id];
-      } catch (err) {
-        if (err.status === 401) { await load(); return; }
-        failed++;
+    var deleteAll = picked.length === state.sales.length;
+    var label = deleteAll ? 'all sales history' : picked.length + ' sales';
+    if (!window.confirm('Delete ' + label + '? Their quantities will be added back to stock.')) return;
+    try {
+      var result = await api('/api/sales', 'DELETE',
+        deleteAll ? { all: true } : { ids: picked.map(function (s) { return s.id; }) });
+      selectedSaleIds = {};
+      await load();
+      if (!result.stockRestored) {
+        showError('Sales deleted, but some quantities could not be added back to stock (the vegetable may no longer exist).');
       }
-    }
-    await load();
-    if (failed) {
-      showError(failed + ' sale(s) could not be deleted. The rest were deleted.');
-    } else if (notRestored) {
-      showError('Sales deleted, but some quantities could not be added back to stock (the vegetable may no longer exist).');
+    } catch (err) {
+      if (err.status === 401) { await load(); return; }
+      showError(err.message);
     }
   }
 
