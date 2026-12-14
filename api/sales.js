@@ -1,6 +1,9 @@
 // /api/sales
-//   GET    -> recent sales, newest first (max 100).
-//   DELETE -> delete one sale by id (body: { id }) and add the sold
+//   GET    -> recent sales, newest first (max 200, matching the
+//             LTRIM cap in api/sell.js, so Select-all really is all).
+//   DELETE -> delete one sale by id (body: { id }), several at once
+//             (body: { ids: [...] }), or the whole history
+//             (body: { all: true }), adding the sold
 //             quantity back to that vegetable's stock, so the books
 //             stay correct. The history entry is removed from the Redis
 //             list with LREM using the exact stored string (count 1).
@@ -9,7 +12,7 @@
 //             500 g, "2 pcs" -> 2 pieces). If the quantity cannot be
 //             parsed, or the vegetable no longer exists, only the record
 //             is deleted and the response says stock was not restored.
-const { redis } = require('./_lib/store');
+const { redis, hgetallToObject } = require('./_lib/store');
 const { send, sendError, readBody, badRequest, notFound } = require('./_lib/http');
 const { requireAuth } = require('./_lib/auth');
 
@@ -28,6 +31,9 @@ function parseQtyText(qtyText) {
 
 async function handleDelete(req, res) {
   const body = await readBody(req);
+  if (body.all === true || Array.isArray(body.ids)) {
+    return handleBulkDelete(req, res, body);
+  }
   if (!body.id || typeof body.id !== 'string') {
     throw badRequest('Missing sale id.');
   }
@@ -74,11 +80,76 @@ async function handleDelete(req, res) {
   return send(res, 200, { deleted: true, stockRestored, restoredAmount: stockRestored ? amount : null });
 }
 
+// Delete many sales in ONE request. The old frontend looped one
+// DELETE per sale (78+ round trips), which was slow and could stop
+// part-way, leaving history half-deleted. Here the whole list is read
+// once, split into keep/delete, stock is restored in aggregate, and
+// the kept entries are written back in one go.
+async function handleBulkDelete(req, res, body) {
+  const deleteAll = body.all === true;
+  const ids = Array.isArray(body.ids)
+    ? body.ids.filter((id) => typeof id === 'string' && id)
+    : [];
+  if (!deleteAll && !ids.length) throw badRequest('Missing sale ids.');
+  const wanted = new Set(ids);
+
+  const rawList = await redis('LRANGE', 'sales', 0, -1);
+  const list = Array.isArray(rawList) ? rawList : [];
+  const keep = [];
+  const removedSales = [];
+  for (const raw of list) {
+    let sale = null;
+    try { sale = JSON.parse(raw); } catch (_) { sale = null; }
+    if (sale && (deleteAll || wanted.has(sale.id))) removedSales.push(sale);
+    else keep.push(raw);
+  }
+  if (!removedSales.length) throw notFound('Sale not found.');
+
+  // Aggregate quantities to restore per vegetable.
+  const restoreByItem = {};
+  let notRestored = 0;
+  for (const sale of removedSales) {
+    let amount = null;
+    if (typeof sale.amount === 'number' && Number.isFinite(sale.amount) && sale.amount > 0) {
+      amount = Math.round(sale.amount);
+    } else {
+      amount = parseQtyText(sale.qtyText);
+    }
+    if (amount !== null && sale.itemId) {
+      restoreByItem[sale.itemId] = (restoreByItem[sale.itemId] || 0) + amount;
+    } else {
+      notRestored++;
+    }
+  }
+
+  // Rewrite the history list with only the kept entries (order kept).
+  await redis('DEL', 'sales');
+  if (keep.length) await redis('RPUSH', 'sales', ...keep);
+
+  // Add quantities back to stock, one write per affected vegetable.
+  const itemIds = Object.keys(restoreByItem);
+  if (itemIds.length) {
+    const items = hgetallToObject(await redis('HGETALL', 'items'));
+    for (const itemId of itemIds) {
+      if (!items[itemId]) { notRestored++; continue; }
+      const item = JSON.parse(items[itemId]);
+      item.stock += restoreByItem[itemId];
+      await redis('HSET', 'items', item.id, JSON.stringify(item));
+    }
+  }
+  return send(res, 200, {
+    deleted: removedSales.length,
+    stockRestored: notRestored === 0,
+    notRestored,
+    remaining: keep.length,
+  });
+}
+
 module.exports = async (req, res) => {
   try {
     if (!requireAuth(req, res)) return;
     if (req.method === 'GET') {
-      const raw = await redis('LRANGE', 'sales', 0, 99);
+      const raw = await redis('LRANGE', 'sales', 0, 199);
       const sales = (Array.isArray(raw) ? raw : [])
         .map((v) => {
           try {
